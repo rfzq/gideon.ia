@@ -1,1 +1,17 @@
-
+{
+  "apps": {
+    "steam": "C:\\Program Files (x86)\\Steam\\steam.exe",
+    "bloco de notas": "notepad.exe",
+    "notepad": "notepad.exe",
+    "calculadora": "calc.exe"
+  },
+  "contatos": {
+    "Neto": "5517999999999"
+  },
+  "loja": {
+    "nome": "CB Chefe's Burguer",
+    "whatsapp": "5517988888888",
+    "endereco_padrao": "Rua Exemplo, 123 - São José do Rio Preto, SP",
+    "pagamento_padrao": "Pix"
+  }
+}

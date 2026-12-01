@@ -25,6 +25,14 @@ Quando for apenas conversa, responda normalmente sem tag [ACAO].
 """
 
 
+def _esta_na_render() -> bool:
+    return bool(
+        (os.getenv("RENDER") or "").strip()
+        or (os.getenv("RENDER_SERVICE_ID") or "").strip()
+        or (os.getenv("DISABLE_LOCAL_ACTIONS") or "").strip().lower() in ("1", "true", "yes")
+    )
+
+
 def _obter_config_llm() -> Dict[str, str]:
     api_key = (
         os.getenv("LLM_API_KEY")
@@ -80,7 +88,10 @@ async def _consultar_modelo(mensagens: List[Dict[str, str]]) -> str:
     payload_msgs = [{"role": "system", "content": SYSTEM_PROMPT}] + mensagens
 
     async with httpx.AsyncClient(timeout=90.0) as client:
-        if "/api/chat" in base_url or (not api_key and ("11434" in base_url or "localhost" in base_url or "127.0.0.1" in base_url)):
+        if "/api/chat" in base_url or (
+            not api_key
+            and ("11434" in base_url or "localhost" in base_url or "127.0.0.1" in base_url)
+        ):
             url = base_url if base_url.endswith("/api/chat") else f"{base_url}/api/chat"
             resp = await client.post(
                 url,
@@ -140,7 +151,11 @@ async def chat_endpoint(request: Request):
 
     mensagens_limpas: List[Dict[str, str]] = []
     for item in historico[-10:]:
-        if isinstance(item, dict) and item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str):
+        if (
+            isinstance(item, dict)
+            and item.get("role") in ("user", "assistant")
+            and isinstance(item.get("content"), str)
+        ):
             mensagens_limpas.append({"role": item["role"], "content": item["content"]})
     mensagens_limpas.append({"role": "user", "content": mensagem})
 
@@ -155,10 +170,13 @@ async def chat_endpoint(request: Request):
 
             if acao_raw:
                 acao_prep = preparar_acao(acao_raw)
-                resultado_acao = executar_acao_backend(acao_prep)
-                detalhe = resultado_acao.get("detalhe", "")
-                if detalhe:
-                    yield f"\n\n[{detalhe}]"
+                if _esta_na_render():
+                    yield "\n\n[Ações locais ficam disponíveis apenas na instância local do Gideon.]"
+                else:
+                    resultado_acao = executar_acao_backend(acao_prep)
+                    detalhe = resultado_acao.get("detalhe", "")
+                    if detalhe:
+                        yield f"\n\n[{detalhe}]"
         except httpx.HTTPStatusError as exc:
             yield f"[Erro HTTP {exc.response.status_code}: {exc.response.text[:200]}]"
         except Exception as exc:

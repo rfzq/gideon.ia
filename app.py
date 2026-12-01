@@ -1,154 +1,167 @@
 import json
 import os
 import re
-from typing import Any, Dict, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
-from fastapi.templating import Jinja2Templates
 import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.templating import Jinja2Templates
 
 from tools import executar_acao_backend, preparar_acao
 
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = BASE_DIR / "templates"
+
 app = FastAPI(title="Gideon")
-templates = Jinja2Templates(directory="templates")
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
-MODELO = os.getenv("GIDEON_MODEL", "qwen3.5:4b")
-MAX_MENSAGENS_HISTORICO = 8
-ACAO_REGEX = re.compile(r"\[ACAO\]\s*(\{.*?\})\s*\[/ACAO\]", re.DOTALL)
-
-SYSTEM_PROMPT = """
-És o Gideon, assistente pessoal do Rafa no Windows. Responde sempre em português, curto, direto e natural.
-Quando houver pedido explícito para executar uma ação, inclua APENAS UMA tag no final da resposta neste formato exato:
-[ACAO]{"tipo":"abrir_app","alvo":"spotify"}[/ACAO]
-[ACAO]{"tipo":"youtube","termo":"nome do canal ou video","tocar":true}[/ACAO]
-[ACAO]{"tipo":"whatsapp","contato":"Neto","mensagem":"texto da mensagem"}[/ACAO]
-[ACAO]{"tipo":"pedir_lanche","itens":["1 x-burguer","1 coca lata"],"observacoes":"sem cebola","endereco":"Rua X","pagamento":"Pix"}[/ACAO]
-Regras:
-1. Em conversa comum, NUNCA use [ACAO].
-2. Para pedir lanche, só gere [ACAO] quando souber pelo menos os itens; se faltar item, pergunte antes.
-3. Para WhatsApp, se faltar o destinatário ou o texto da mensagem, pergunte antes de gerar [ACAO].
+SYSTEM_PROMPT = """Você é o Gideon, um assistente direto, rápido e prestativo.
+Quando o usuário pedir uma ação do sistema ou aplicativo, você pode incluir no final da resposta uma tag no formato:
+[ACAO]{"tipo":"abrir_app","alvo":"notepad"}[/ACAO]
+Tipos suportados: abrir_app, youtube, whatsapp, pedir_lanche.
+Quando for apenas conversa, responda normalmente sem tag [ACAO].
 """
 
-historico = [{"role": "system", "content": SYSTEM_PROMPT.strip()}]
+
+def _obter_config_llm() -> Dict[str, str]:
+    api_key = (
+        os.getenv("LLM_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or os.getenv("OPENROUTER_API_KEY")
+        or ""
+    ).strip()
+
+    base_url = (
+        os.getenv("LLM_API_URL")
+        or os.getenv("OPENAI_BASE_URL")
+        or os.getenv("OLLAMA_HOST")
+        or ""
+    ).strip().rstrip("/")
+
+    modelo = (
+        os.getenv("LLM_MODEL")
+        or os.getenv("MODEL_NAME")
+        or ("gpt-4o-mini" if api_key else "qwen3.5:4b")
+    ).strip()
+
+    if not base_url:
+        base_url = "https://api.openai.com/v1" if api_key else "http://127.0.0.1:11434"
+
+    return {
+        "api_key": api_key,
+        "base_url": base_url,
+        "modelo": modelo,
+    }
 
 
-def montar_mensagens():
-    if len(historico) <= 1 + MAX_MENSAGENS_HISTORICO:
-        return historico
-    return [historico[0]] + historico[-MAX_MENSAGENS_HISTORICO:]
-
-
-def extrair_acao(texto: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-    match = ACAO_REGEX.search(texto)
+def _extrair_acao(texto: str) -> Optional[Dict[str, Any]]:
+    match = re.search(r"\[ACAO\]\s*(\{.*?\})\s*\[/ACAO\]", texto, flags=re.DOTALL)
     if not match:
-        return texto.strip(), None
-
-    texto_limpo = ACAO_REGEX.sub("", texto).strip()
+        return None
     try:
         dados = json.loads(match.group(1))
-        if isinstance(dados, dict):
-            return texto_limpo, preparar_acao(dados)
-    except json.JSONDecodeError:
-        pass
-    return texto_limpo, None
+        return dados if isinstance(dados, dict) else None
+    except Exception:
+        return None
+
+
+def _limpar_texto_acao(texto: str) -> str:
+    return re.sub(r"\[ACAO\]\s*\{.*?\}\s*\[/ACAO\]", "", texto, flags=re.DOTALL).strip()
+
+
+async def _consultar_modelo(mensagens: List[Dict[str, str]]) -> str:
+    cfg = _obter_config_llm()
+    base_url = cfg["base_url"]
+    api_key = cfg["api_key"]
+    modelo = cfg["modelo"]
+
+    payload_msgs = [{"role": "system", "content": SYSTEM_PROMPT}] + mensagens
+
+    async with httpx.AsyncClient(timeout=90.0) as client:
+        if "/api/chat" in base_url or (not api_key and ("11434" in base_url or "localhost" in base_url or "127.0.0.1" in base_url)):
+            url = base_url if base_url.endswith("/api/chat") else f"{base_url}/api/chat"
+            resp = await client.post(
+                url,
+                json={
+                    "model": modelo,
+                    "messages": payload_msgs,
+                    "stream": False,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return ((data.get("message") or {}).get("content") or "").strip()
+
+        url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        resp = await client.post(
+            url,
+            headers=headers,
+            json={
+                "model": modelo,
+                "messages": payload_msgs,
+                "temperature": 0.7,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        choices = data.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            return (msg.get("content") or "").strip()
+        return ""
 
 
 @app.get("/", response_class=HTMLResponse)
-async def home(request: Request):
+async def index(request: Request):
+    cfg = _obter_config_llm()
     return templates.TemplateResponse(
-        request=request,
-        name="index.html",
-        context={"request": request, "modelo": MODELO},
+        "index.html",
+        {
+            "request": request,
+            "modelo": cfg["modelo"],
+        },
     )
-
-
-@app.post("/executar")
-async def executar(request: Request):
-    dados = await request.json()
-    acao = dados.get("acao")
-    if not isinstance(acao, dict):
-        return {"ok": False, "detalhe": "Payload inválido."}
-    return executar_acao_backend(acao)
-
-
-@app.post("/limpar")
-async def limpar():
-    del historico[1:]
-    return {"ok": True}
 
 
 @app.post("/chat")
-async def chat(request: Request):
-    dados = await request.json()
-    mensagem = (dados.get("mensagem") or "").strip()
+async def chat_endpoint(request: Request):
+    body = await request.json()
+    mensagem = (body.get("mensagem") or body.get("message") or "").strip()
+    historico = body.get("historico") if isinstance(body.get("historico"), list) else []
+
     if not mensagem:
-        return {"erro": "Mensagem vazia"}
+        return JSONResponse({"erro": "Mensagem vazia."}, status_code=400)
 
-    historico.append({"role": "user", "content": mensagem})
-    mensagens_envio = montar_mensagens()
+    mensagens_limpas: List[Dict[str, str]] = []
+    for item in historico[-10:]:
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str):
+            mensagens_limpas.append({"role": item["role"], "content": item["content"]})
+    mensagens_limpas.append({"role": "user", "content": mensagem})
 
-    async def gerar_stream():
-        buffer_total = []
-        enviado_ate = 0
+    async def stream_resposta():
         try:
-            async with httpx.AsyncClient(timeout=180.0) as client:
-                async with client.stream(
-                    "POST",
-                    OLLAMA_URL,
-                    json={
-                        "model": MODELO,
-                        "messages": mensagens_envio,
-                        "stream": True,
-                        "think": False,
-                        "keep_alive": "30m",
-                        "options": {
-                            "num_ctx": 2048,
-                            "num_predict": 240,
-                            "temperature": 0.4,
-                        },
-                    },
-                ) as resp:
-                    resp.raise_for_status()
-                    async for linha in resp.aiter_lines():
-                        if not linha:
-                            continue
-                        payload = json.loads(linha)
-                        parte = payload.get("message", {}).get("content", "")
-                        if not parte:
-                            continue
+            resposta_bruta = await _consultar_modelo(mensagens_limpas)
+            acao_raw = _extrair_acao(resposta_bruta)
+            texto_visivel = _limpar_texto_acao(resposta_bruta)
 
-                        buffer_total.append(parte)
-                        texto_atual = "".join(buffer_total)
-                        idx_tag = texto_atual.find("[ACAO]")
+            if texto_visivel:
+                yield texto_visivel
 
-                        if idx_tag == -1:
-                            limite_seguro = max(enviado_ate, len(texto_atual) - 6)
-                            if limite_seguro > enviado_ate:
-                                yield texto_atual[enviado_ate:limite_seguro]
-                                enviado_ate = limite_seguro
-                        else:
-                            if idx_tag > enviado_ate:
-                                yield texto_atual[enviado_ate:idx_tag]
-                                enviado_ate = idx_tag
+            if acao_raw:
+                acao_prep = preparar_acao(acao_raw)
+                resultado_acao = executar_acao_backend(acao_prep)
+                detalhe = resultado_acao.get("detalhe", "")
+                if detalhe:
+                    yield f"\n\n[{detalhe}]"
+        except httpx.HTTPStatusError as exc:
+            yield f"[Erro HTTP {exc.response.status_code}: {exc.response.text[:200]}]"
+        except Exception as exc:
+            yield f"[Erro: {exc}]"
 
-            texto_final_bruto = "".join(buffer_total)
-            idx_tag_final = texto_final_bruto.find("[ACAO]")
-            if idx_tag_final == -1 and len(texto_final_bruto) > enviado_ate:
-                yield texto_final_bruto[enviado_ate:]
-
-            texto_limpo, acao_obj = extrair_acao(texto_final_bruto)
-            if texto_limpo:
-                historico.append({"role": "assistant", "content": texto_limpo})
-
-            if acao_obj:
-                yield f"\n__GIDEON_ACAO__{json.dumps(acao_obj, ensure_ascii=False)}__FIM_ACAO__"
-        except Exception as erro:
-            yield f"\n[Erro: {erro}]"
-
-    return StreamingResponse(
-        gerar_stream(),
-        media_type="text/plain; charset=utf-8",
-        headers={"X-Accel-Buffering": "no"},
-    )
+    return StreamingResponse(stream_resposta(), media_type="text/plain; charset=utf-8")
